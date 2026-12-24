@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import re
 import shutil
 import subprocess
@@ -255,6 +256,65 @@ def fetch_text(url: str) -> str:
         return response.read().decode("utf-8", errors="replace")
 
 
+def live_page_records(html: str):
+    """Extract only video tiles on the selected Videos tab (not recommendations)."""
+    match = re.search(r'\b(?:var\s+)?ytInitialData\s*=\s*', html)
+    if not match:
+        # Legacy layout used before ytInitialData exposed the current tile model.
+        for item in YOUTUBE_LOCKUP_RE.finditer(html):
+            yield (
+                normalize_video_id(item.group("video_id")),
+                decode_json_string(item.group("title")),
+                decode_json_string(item.group("views")),
+                decode_json_string(item.group("age")),
+                None,
+            )
+        return
+
+    data, _ = json.JSONDecoder().raw_decode(html[match.end():])
+    tabs = data.get("contents", {}).get("twoColumnBrowseResultsRenderer", {}).get("tabs", [])
+    selected = [t["tabRenderer"] for t in tabs if t.get("tabRenderer", {}).get("selected")]
+    if len(selected) != 1 or selected[0].get("title") != "Videos":
+        raise RuntimeError("YouTube response does not contain a selected Videos tab")
+    grid = selected[0].get("content", {}).get("richGridRenderer", {}).get("contents", [])
+    for entry in grid:
+        content = entry.get("richItemRenderer", {}).get("content", {})
+        model = content.get("lockupViewModel", {})
+        if model:
+            if model.get("contentType") != "LOCKUP_CONTENT_TYPE_VIDEO":
+                continue
+            meta = model.get("metadata", {}).get("lockupMetadataViewModel", {})
+            title = meta.get("title", {}).get("content", "")
+            texts = [
+                part.get("text", {})
+                for row in meta.get("metadata", {}).get("contentMetadataViewModel", {}).get("metadataRows", [])
+                for part in row.get("metadataParts", [])
+            ]
+            labels = [t.get("accessibilityLabel") or t.get("content", "") for t in texts]
+            views = next((label for label in labels if "view" in label.lower()), "")
+            age = next((label for label in labels if estimate_published_at(label)), "")
+            # Duration badges are optional; never invent a value.
+            duration = None
+            for overlay in model.get("contentImage", {}).get("thumbnailViewModel", {}).get("overlays", []):
+                for badge in overlay.get("thumbnailBottomOverlayViewModel", {}).get("badges", []):
+                    duration = parse_duration_to_seconds(badge.get("thumbnailBadgeViewModel", {}).get("text", ""))
+                    if duration is not None:
+                        break
+                if duration is not None:
+                    break
+            yield model.get("contentId"), title, views, age, duration
+            continue
+
+        # Older rich-grid renderer shape.
+        video = content.get("videoRenderer", {})
+        if video:
+            def flatten(container):
+                return container.get("simpleText") or "".join(r.get("text", "") for r in container.get("runs", []))
+            yield (video.get("videoId"), flatten(video.get("title", {})),
+                   flatten(video.get("viewCountText", {})), flatten(video.get("publishedTimeText", {})),
+                   parse_duration_to_seconds(flatten(video.get("lengthText", {}))))
+
+
 def parse_youtube_page(channel_url: str, output_path: Path) -> dict:
     html = fetch_text(channel_url)
     existing_videos = load_existing_videos(output_path)
@@ -272,17 +332,17 @@ def parse_youtube_page(channel_url: str, output_path: Path) -> dict:
     seen_video_ids = set()
     generated_at = datetime.now(timezone.utc)
 
-    for match in YOUTUBE_LOCKUP_RE.finditer(html):
-        video_id = normalize_video_id(match.group("video_id"))
-        if not video_id:
-            continue
+    for video_id, title, views_label, age_label, duration in live_page_records(html):
+        video_id = normalize_video_id(video_id)
+        if not video_id or not re.fullmatch(r"[A-Za-z0-9_-]{11}", video_id) or not title.strip():
+            raise RuntimeError("Invalid video tile in the YouTube Videos tab")
         if video_id in seen_video_ids:
             continue
         seen_video_ids.add(video_id)
 
-        title = collapse_whitespace(decode_json_string(match.group("title")))
-        age_label = collapse_whitespace(decode_json_string(match.group("age")))
-        views_label = collapse_whitespace(decode_json_string(match.group("views")))
+        title = collapse_whitespace(title)
+        age_label = collapse_whitespace(age_label)
+        views_label = collapse_whitespace(views_label)
         existing = existing_videos.get(video_id, {})
 
         videos.append(
@@ -293,14 +353,21 @@ def parse_youtube_page(channel_url: str, output_path: Path) -> dict:
                 "url": f"https://www.youtube.com/watch?v={video_id}",
                 "summary": existing.get("summary") or "",
                 "description": existing.get("description") or "",
-                "published_at": estimate_published_at(age_label, generated_at),
-                "published_at_precision": "estimated-from-relative-age",
+                "published_at": existing.get("published_at") or estimate_published_at(age_label, generated_at),
+                "published_at_precision": (existing.get("published_at_precision") if existing.get("published_at") else "estimated-from-relative-age"),
                 "age_label": None,
-                "view_count": parse_view_count(views_label),
-                "duration_seconds": existing.get("duration_seconds"),
+                "view_count": parse_view_count(views_label) if views_label else existing.get("view_count"),
+                "duration_seconds": duration if duration is not None else existing.get("duration_seconds"),
                 "tag_label": existing.get("tag_label"),
             }
         )
+
+    # A cached record is not evidence that a live fetch succeeded.
+    if not videos:
+        raise RuntimeError(f"No live YouTube page entries found for {channel_url}; retained catalogue unchanged")
+    print(f"Parsed {len(videos)} unique live videos before retaining older entries.", file=sys.stderr)
+    if existing_videos and not (seen_video_ids & existing_videos.keys()):
+        raise RuntimeError("No overlap between live results and existing catalogue; full backfill required")
 
     for existing in existing_videos.values():
         video_id = existing.get("video_id")
@@ -311,9 +378,6 @@ def parse_youtube_page(channel_url: str, output_path: Path) -> dict:
         copied["position"] = len(videos)
         videos.append(copied)
         seen_video_ids.add(video_id)
-
-    if not videos:
-        raise RuntimeError(f"No live YouTube page entries found for {channel_url}")
 
     return {
         "channel_name": "The Data Signal",
@@ -432,6 +496,12 @@ def parse_ytdlp(channel_url: str) -> dict:
 
 
 def write_output(payload: dict, output_path: Path) -> None:
+    # Do not advance the sync timestamp or regenerate relative ages on a cache-only / no-change run.
+    if output_path.exists() and payload.get("source_mode") != "html-fallback":
+        current = json.loads(output_path.read_text(encoding="utf-8"))
+        if current.get("videos") == payload.get("videos"):
+            print("Live source verified; catalogue records unchanged.")
+            return
     output_path.parent.mkdir(parents=True, exist_ok=True)
     output_path.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
 
@@ -456,6 +526,11 @@ def parse_args() -> argparse.Namespace:
         help="Existing rendered HTML page to parse when yt-dlp is unavailable.",
     )
     parser.add_argument(
+        "--live-page-only",
+        action="store_true",
+        help="Read the public Videos tab directly, without yt-dlp or local HTML fallback.",
+    )
+    parser.add_argument(
         "--no-fallback",
         action="store_true",
         help="Fail instead of parsing the current HTML page if yt-dlp import fails.",
@@ -467,6 +542,22 @@ def main() -> int:
     args = parse_args()
     output_path = Path(args.output).resolve()
     fallback_html = Path(args.fallback_html).resolve()
+
+    # Opt-in official API route: no YouTube login, scraping, or fallback on API errors.
+    api_key = os.environ.get("YOUTUBE_API_KEY", "").strip()
+    if api_key:
+        from youtube_data_api import import_public_uploads
+
+        payload = import_public_uploads(args.channel_url, api_key, summarize_description)
+        write_output(payload, output_path)
+        print(f"Verified {len(payload['videos'])} public uploads via YouTube Data API.")
+        return 0
+
+    if args.live_page_only:
+        payload = parse_youtube_page(args.channel_url, output_path)
+        write_output(payload, output_path)
+        print(f"Verified live Videos tab; catalogue contains {len(payload['videos'])} records including retained older entries.")
+        return 0
 
     try:
         payload = parse_ytdlp(args.channel_url)
@@ -480,7 +571,7 @@ def main() -> int:
 
         try:
             payload = parse_youtube_page(args.channel_url, output_path)
-            payload["import_note"] = f"Used live YouTube page fallback because yt-dlp failed: {exc}"
+            payload["import_note"] = "Used live YouTube page fallback because yt-dlp failed."
             write_output(payload, output_path)
             print(
                 f"Imported {len(payload['videos'])} videos from live YouTube page fallback into {output_path.relative_to(WORKSPACE_ROOT)}.",
@@ -498,7 +589,7 @@ def main() -> int:
         if args.no_fallback:
             raise
         payload = parse_html_fallback(fallback_html)
-        payload["import_note"] = f"Used local HTML fallback because live imports failed: {exc}"
+        payload["import_note"] = "Used local HTML fallback because live imports failed."
         write_output(payload, output_path)
         print(
             f"Imported {len(payload['videos'])} videos from HTML fallback into {output_path.relative_to(WORKSPACE_ROOT)}.",

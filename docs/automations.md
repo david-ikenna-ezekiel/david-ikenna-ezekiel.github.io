@@ -74,6 +74,7 @@ This file tracks every automation-like behavior used by the site.
 - Trigger: Manual run when you want to refresh the catalogue locally
 - Source:
   - `scripts/import-youtube-catalogue.py`
+  - `scripts/youtube_data_api.py` (optional official public-data route)
   - `scripts/render-youtube-catalogue.py`
   - `scripts/update-youtube-catalogue.sh`
 - Command:
@@ -88,11 +89,17 @@ This file tracks every automation-like behavior used by the site.
   - `youtube-cv-timeline.html`
 - Notes:
   - Local runs allow HTML fallback so the page can still be regenerated without network access.
-  - CI runs use `--no-fallback` so a failed fetch does not silently reuse stale data.
+  - CI runs use `--no-fallback`; the live-page fallback must parse at least one actual live record before merging cached records. A zero-result fetch fails without changing the catalogue or advancing its timestamp.
+  - Identical records do not advance the timestamp or trigger a refresh commit.
+  - Recommended: enable the [YouTube Data API v3](https://developers.google.com/youtube/data/guides/authentication) in a Google Cloud project, create an API key restricted to that API, and add it as the repository Actions secret `YOUTUBE_API_KEY` (never commit the key or share it in chat). No channel OAuth, login cookie, or write access is needed.
+  - Setting the secret opts into the official uploads playlist: this includes public Shorts and completed live uploads as well as ordinary videos, unlike the original videos-tab scrape. Review that scope before setting the key. The API route pages through all uploads, retrieves public video details in batches, excludes non-public and upcoming/live items, and fails closed if the API request fails. It does not fall back to cached data.
+  - Until the secret is set, CI reads the public Videos tab directly (without installing or retrying yt-dlp). If YouTube blocks or changes that page, the run fails rather than reporting a fake refresh. Local manual runs still support yt-dlp and the explicitly allowed local fallback.
+  - Run tests with `python -m unittest discover -s tests -p 'test_youtube_catalogue.py'`. Run the workflow manually on a repair branch to test it without pushing to the shared refresh branch; only main can push catalogue changes.
+  - Keep the obsolete private repository's **Refresh YouTube Catalogue** workflow disabled; this Pages repository is the sole source of the website refresh.
   - The importer retries `yt-dlp` up to three times before failing.
   - If `yt-dlp` still fails, the workflow log should now include the underlying `yt-dlp` stderr/stdout instead of only a Python traceback.
   - If `yt-dlp` fails, the importer tries a live YouTube page fallback before considering any local HTML fallback.
-  - The live page fallback refreshes visible ordering, relative age labels, and view counts, then merges in older known catalogue entries so older videos are not dropped.
+  - The live-page fallback reads structured video tiles from the selected Videos tab, including the current icon-based view counts and duration badges. It requires overlap with a prior catalogue before merging older entries; if there is no overlap, do a full API backfill rather than imply complete coverage.
 
 ### Drive article sync
 
